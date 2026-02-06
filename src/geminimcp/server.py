@@ -19,7 +19,11 @@ import shutil
 mcp = FastMCP("Gemini MCP Server-from guda.studio")
 
 
-def run_shell_command(cmd: list[str], cwd: str | None = None) -> Generator[str, None, None]:
+def run_shell_command(
+    cmd: list[str],
+    cwd: str | None = None,
+    timeout_seconds: float | None = None,
+) -> Generator[str, None, None]:
     """Execute a command and stream its output line-by-line.
 
     Args:
@@ -75,9 +79,23 @@ def run_shell_command(cmd: list[str], cwd: str | None = None) -> Generator[str, 
 
     thread = threading.Thread(target=read_output)
     thread.start()
+    start_time = time.monotonic()
 
     # Yield lines while process is running
     while True:
+        if (
+            timeout_seconds is not None
+            and timeout_seconds > 0
+            and time.monotonic() - start_time > timeout_seconds
+        ):
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            thread.join(timeout=5)
+            raise TimeoutError(f"Command timed out after {timeout_seconds} seconds.")
         try:
             line = output_queue.get(timeout=0.5)
             if line is None:
@@ -154,6 +172,15 @@ async def gemini(
         bool,
         Field(description="Run in sandbox mode. Defaults to `False`."),
     ] = False,
+    timeout_seconds: Annotated[
+        Optional[float],
+        Field(
+            description=(
+                "Overall timeout in seconds for the gemini CLI execution. "
+                "Use `None` or a non-positive value to disable the timeout."
+            )
+        ),
+    ] = 60,
     SESSION_ID: Annotated[
         str,
         "Resume the specified session of the gemini. Defaults to empty string, start a new session.",
@@ -196,35 +223,47 @@ async def gemini(
     err_message = ""
     thread_id: Optional[str] = None
 
-    for line in run_shell_command(cmd, cwd=cd.absolute().as_posix()):
-        try:
-            line_dict = json.loads(line.strip())
-            all_messages.append(line_dict)
-            item_type = line_dict.get("type", "")
-            item_role = line_dict.get("role", "")
-            if item_type == "message" and item_role == "assistant":
-                if (
-                    "The --prompt (-p) flag has been deprecated and will be removed in a future version. Please use a positional argument for your prompt. See gemini --help for more information.\n"
-                    in line_dict.get("content", "")
-                ):
-                    continue
-                agent_messages = agent_messages + line_dict.get("content", "")
-            if line_dict.get("session_id") is not None:
-                thread_id = line_dict.get("session_id")
-            # if "fail" in line_dict.get("type", ""):
-            #     success = False
-            #     err_message = "gemini error: " + line_dict.get("error", {}).get("message", "")
-            #     break
-            # if "error" in line_dict.get("type", ""):
-            #     success = False
-            #     err_message = "gemini error: " + line_dict.get("message", "")
-        except json.JSONDecodeError as error:
-            # Improved error handling: include problematic line
-            err_message += "\n\n[json decode error] " + line
-            continue
-        except Exception as error:
-            err_message += "\n\n[unexpected error] " + f"Unexpected error: {error}. Line: {line!r}"
-            break
+    effective_timeout: Optional[float] = None
+    if timeout_seconds is not None and timeout_seconds > 0:
+        effective_timeout = timeout_seconds
+
+    try:
+        for line in run_shell_command(
+            cmd,
+            cwd=cd.absolute().as_posix(),
+            timeout_seconds=effective_timeout,
+        ):
+            try:
+                line_dict = json.loads(line.strip())
+                all_messages.append(line_dict)
+                item_type = line_dict.get("type", "")
+                item_role = line_dict.get("role", "")
+                if item_type == "message" and item_role == "assistant":
+                    if (
+                        "The --prompt (-p) flag has been deprecated and will be removed in a future version. Please use a positional argument for your prompt. See gemini --help for more information.\n"
+                        in line_dict.get("content", "")
+                    ):
+                        continue
+                    agent_messages = agent_messages + line_dict.get("content", "")
+                if line_dict.get("session_id") is not None:
+                    thread_id = line_dict.get("session_id")
+                # if "fail" in line_dict.get("type", ""):
+                #     success = False
+                #     err_message = "gemini error: " + line_dict.get("error", {}).get("message", "")
+                #     break
+                # if "error" in line_dict.get("type", ""):
+                #     success = False
+                #     err_message = "gemini error: " + line_dict.get("message", "")
+            except json.JSONDecodeError as error:
+                # Improved error handling: include problematic line
+                err_message += "\n\n[json decode error] " + line
+                continue
+            except Exception as error:
+                err_message += "\n\n[unexpected error] " + f"Unexpected error: {error}. Line: {line!r}"
+                break
+    except TimeoutError as error:
+        success = False
+        err_message += f"\n\n[timeout] {error}"
 
 
     if thread_id is None:
