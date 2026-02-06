@@ -115,6 +115,10 @@ claude mcp list
 
 ![](./images/image.png)
 
+### 1.4 超时时间（可选）
+
+`gemini` 工具新增了 `timeout_seconds` 参数，用于控制 Gemini CLI 的整体执行超时时间（默认 60 秒）。当需要禁用超时，可传 `null` 或不大于 0 的值。
+
 ### 2. 配置claude code提示词（可选）
 
 为使claude code更好完成与gemini的协同工作，我们**极力推荐您在 `~/.claude/CLAUDE.md`中添加以下内容**
